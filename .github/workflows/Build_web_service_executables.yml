@@ -1,0 +1,97 @@
+name: 构建 Web 服务版可执行文件
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: 构建 Web 服务版于 ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-latest
+            artifact: DouKDownloader-Web-windows-x64
+            output: dist/DouKDownloader-Web.exe
+            package: DouKDownloader-Web-windows-x64.zip
+          - name: macOS x64
+            os: macos-15-intel
+            artifact: DouKDownloader-Web-macos-x64
+            output: dist/DouKDownloader-Web
+            package: DouKDownloader-Web-macos-x64.tar.gz
+          - name: macOS arm64
+            os: macos-latest
+            artifact: DouKDownloader-Web-macos-arm64
+            output: dist/DouKDownloader-Web
+            package: DouKDownloader-Web-macos-arm64.tar.gz
+
+    steps:
+      - name: 签出存储库
+        uses: actions/checkout@v4
+
+      - name: 设置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装 uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: 安装依赖项
+        run: |
+          uv pip install --system -r requirements.txt pyinstaller
+
+      - name: 构建 Windows 可执行文件
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          pyinstaller `
+            --onefile `
+            --console `
+            --name DouKDownloader-Web `
+            --icon=./static/images/DouK-Downloader.ico `
+            --collect-all yt_dlp `
+            --add-data "locale;locale" `
+            --add-data "static;static" `
+            main.py
+
+      - name: 构建 macOS 可执行文件
+        if: runner.os == 'macOS'
+        run: |
+          pyinstaller \
+            --onefile \
+            --console \
+            --name DouKDownloader-Web \
+            --icon=./static/images/DouK-Downloader.icns \
+            --collect-all yt_dlp \
+            --add-data "locale:locale" \
+            --add-data "static:static" \
+            main.py
+
+      - name: 验证可执行文件
+        run: |
+          "${{ matrix.output }}" --help
+        shell: bash
+
+      - name: 打包 Windows 产物
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Compress-Archive `
+            -LiteralPath "${{ matrix.output }}" `
+            -DestinationPath "${{ matrix.package }}" `
+            -Force
+
+      - name: 打包 macOS 产物
+        if: runner.os == 'macOS'
+        run: |
+          tar -czf "${{ matrix.package }}" -C dist DouKDownloader-Web
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.package }}
+          if-no-files-found: error

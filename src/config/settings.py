@@ -74,6 +74,8 @@ class Settings:
         "storage_format": "",
         "cookie": "",
         "cookie_tiktok": "",
+        "youtube_cookie": "",
+        "youtube_search_count": 5,
         "dynamic_cover": False,
         "static_cover": False,
         "proxy": "",

@@ -122,6 +122,10 @@ class Parameter:
         self.preview = BLANK_PREVIEW
         self.ms_token = ""
         self.ms_token_tiktok = ""
+        self.youtube_cookie = self.check_str(kwargs.get("youtube_cookie", ""))
+        self.youtube_search_count = self.__check_youtube_search_count(
+            kwargs.get("youtube_search_count", 5)
+        )
 
         self.headers = DATA_HEADERS
         self.headers_tiktok = DATA_HEADERS_TIKTOK
@@ -850,6 +854,14 @@ class Parameter:
             "max_pages": self.max_pages,
             "run_command": " ".join(self.run_command[::-1]),
             "ffmpeg": self.ffmpeg.path or "",
+            "live_qualities": self.live_qualities,
+            "timeout": self.timeout,
+            "douyin_platform": self.douyin_platform,
+            "tiktok_platform": self.tiktok_platform,
+            "browser_info": self.browser_info,
+            "browser_info_tiktok": self.browser_info_tiktok,
+            "youtube_cookie": self.youtube_cookie,
+            "youtube_search_count": self.youtube_search_count,
         }
 
     async def set_settings_data(
@@ -888,7 +900,13 @@ class Parameter:
                 "proxy_tiktok",
             ),
         )
+        self.youtube_cookie = self.check_str(data.pop("youtube_cookie", ""))
+        self.youtube_search_count = self.__check_youtube_search_count(
+            data.pop("youtube_search_count", 5)
+        )
         self.set_general_params(data)
+        self.set_headers_cookie()
+        self.settings.update(self.get_settings_data())
 
     async def __update_cookie_data(self, data: dict) -> None:
         for i, j in zip(("cookie", "cookie_tiktok"), (_("抖音"), "TikTok")):
@@ -960,8 +978,13 @@ class Parameter:
 
     def set_general_params(self, data: dict[str, Any]) -> None:
         for i, j in data.items():
-            if j is not None:
-                self.__CHECK[i](j)
+            if j is not None and i in self.__CHECK:
+                setattr(self, i, self.__CHECK[i](j))
+
+    def __check_youtube_search_count(self, value: int) -> int:
+        if not isinstance(value, int):
+            return 5
+        return min(max(value, 1), 10)
 
     async def set_proxy(self, proxy: str | None, proxy_tiktok: str | None):
         if isinstance(proxy, str):

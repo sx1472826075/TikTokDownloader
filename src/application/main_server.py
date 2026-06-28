@@ -1,8 +1,12 @@
+from asyncio import Lock, create_task, to_thread
 from textwrap import dedent
+from time import time
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException
-from fastapi.responses import RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
+from pydantic import BaseModel, Field
 from uvicorn import Config, Server
 
 from ..custom import (
@@ -35,12 +39,112 @@ from ..models import (
 )
 from ..translation import _
 from .main_terminal import TikTok
+from .web_index import WEB_INDEX_HTML
 
 if TYPE_CHECKING:
     from ..config import Parameter
     from ..manager import Database
 
 __all__ = ["APIServer"]
+
+
+class WebSettings(BaseModel):
+    cookie: str | None = None
+    cookie_tiktok: str | None = None
+    youtube_cookie: str | None = None
+    youtube_search_count: int | None = Field(default=None, ge=1, le=10)
+    root: str | None = None
+    folder_name: str | None = None
+
+
+class DouyinParseRequest(BaseModel):
+    text: str
+
+
+class DouyinDownloadRequest(BaseModel):
+    detail_id: str
+
+
+class YouTubeSearchRequest(BaseModel):
+    keyword: str
+    count: int | None = Field(default=None, ge=1, le=10)
+
+
+class WebDownloadProgress:
+    def __init__(self, job: dict):
+        self.job = job
+        self.index = 0
+
+    def __enter__(self):
+        self.job["stage"] = "下载文件"
+        self.job["message"] = "正在下载文件..."
+        self.job["updated_at"] = time()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.refresh()
+        return False
+
+    def add_task(
+        self,
+        description: str,
+        total: int | None = None,
+        completed: int = 0,
+    ) -> int:
+        self.index += 1
+        task_id = self.index
+        self.job["tasks"][task_id] = {
+            "id": task_id,
+            "description": description,
+            "total": total or 0,
+            "completed": completed,
+            "percent": self.calculate_percent(completed, total or 0),
+            "status": "downloading",
+        }
+        self.job["current"] = description
+        self.refresh()
+        return task_id
+
+    def update(self, task_id: int, advance: int = 0, **kwargs) -> None:
+        if task := self.job["tasks"].get(task_id):
+            task["completed"] += advance or 0
+            if kwargs.get("completed") is not None:
+                task["completed"] = kwargs["completed"]
+            if kwargs.get("total") is not None:
+                task["total"] = kwargs["total"] or 0
+            task["percent"] = self.calculate_percent(
+                task["completed"],
+                task["total"],
+            )
+            self.job["current"] = task["description"]
+        self.refresh()
+
+    def remove_task(self, task_id: int) -> None:
+        if task := self.job["tasks"].get(task_id):
+            task["status"] = "completed"
+            if task["total"]:
+                task["completed"] = max(task["completed"], task["total"])
+            task["percent"] = self.calculate_percent(
+                task["completed"],
+                task["total"],
+            )
+        self.refresh()
+
+    def refresh(self) -> None:
+        tasks = list(self.job.get("tasks", {}).values())
+        known_tasks = [i for i in tasks if i.get("total")]
+        total = sum(i["total"] for i in known_tasks)
+        completed = sum(min(i["completed"], i["total"]) for i in known_tasks)
+        self.job["total"] = total
+        self.job["completed"] = completed
+        self.job["percent"] = self.calculate_percent(completed, total)
+        self.job["updated_at"] = time()
+
+    @staticmethod
+    def calculate_percent(completed: int, total: int) -> float:
+        if not total:
+            return 0
+        return round(min(completed / total * 100, 100), 1)
 
 
 def token_dependency(token: str = Header(None)):
@@ -64,6 +168,8 @@ class APIServer(TikTok):
             server_mode,
         )
         self.server = None
+        self.download_jobs = {}
+        self.download_lock = Lock()
 
     async def handle_redirect(self, text: str, proxy: str = None) -> str:
         return await self.links.run(
@@ -78,6 +184,212 @@ class APIServer(TikTok):
             "",
             proxy,
         )
+
+    async def parse_douyin_text(self, text: str) -> dict:
+        if not text:
+            raise HTTPException(status_code=400, detail="请先输入抖音作品链接")
+        ids = await self.links.run(text, "detail")
+        if not ids:
+            ids = self.links.detail_id.findall(text)
+        if not ids:
+            raise HTTPException(status_code=400, detail="未能从输入内容中提取抖音作品 ID")
+        root, params, logger = self.record.run(self.parameter)
+        async with logger(root, console=self.console, **params) as record:
+            data = await self._handle_detail(
+                [ids[0]],
+                False,
+                record,
+                api=True,
+                source=False,
+                cookie=self.parameter.cookie_str,
+                proxy=self.parameter.proxy,
+            )
+        if not data:
+            raise HTTPException(status_code=400, detail="解析失败，请检查链接或 Cookie")
+        return self.format_douyin_video(data[0])
+
+    async def start_douyin_download(self, detail_id: str) -> dict:
+        if not detail_id:
+            raise HTTPException(status_code=400, detail="缺少抖音作品 ID")
+        job_id = uuid4().hex
+        job = {
+            "job_id": job_id,
+            "detail_id": detail_id,
+            "status": "queued",
+            "stage": "等待下载",
+            "message": "下载任务已创建",
+            "created_at": time(),
+            "updated_at": time(),
+            "root": str(self.parameter.root.resolve()),
+            "folder_name": self.parameter.folder_name,
+            "tasks": {},
+            "total": 0,
+            "completed": 0,
+            "percent": 0,
+            "current": "",
+        }
+        self.download_jobs[job_id] = job
+        create_task(self.run_douyin_download_job(job_id))
+        return self.public_download_job(job)
+
+    async def run_douyin_download_job(self, job_id: str) -> None:
+        job = self.download_jobs[job_id]
+        progress = WebDownloadProgress(job)
+        async with self.download_lock:
+            original_progress_factory = self.downloader.general_progress_object
+            self.downloader.general_progress_object = lambda: progress
+            try:
+                self.update_download_job(
+                    job,
+                    status="running",
+                    stage="解析作品",
+                    message="正在获取抖音作品信息...",
+                )
+                root, params, logger = self.record.run(self.parameter)
+                async with logger(root, console=self.console, **params) as record:
+                    preview = await self._handle_detail(
+                        [job["detail_id"]],
+                        False,
+                        record,
+                        api=False,
+                        source=False,
+                        cookie=self.parameter.cookie_str,
+                        proxy=self.parameter.proxy,
+                    )
+                if preview is None:
+                    raise RuntimeError("下载失败，请检查链接或 Cookie")
+                self.update_download_job(
+                    job,
+                    status="completed",
+                    stage="下载完成",
+                    message="下载完成",
+                    preview=preview,
+                )
+                progress.refresh()
+            except Exception as e:
+                self.update_download_job(
+                    job,
+                    status="failed",
+                    stage="下载失败",
+                    message=str(e),
+                    error=str(e),
+                )
+            finally:
+                self.downloader.general_progress_object = original_progress_factory
+
+    def get_download_job(self, job_id: str) -> dict:
+        if job := self.download_jobs.get(job_id):
+            return self.public_download_job(job)
+        raise HTTPException(status_code=404, detail="下载任务不存在或已过期")
+
+    @staticmethod
+    def update_download_job(job: dict, **updates) -> None:
+        job.update(updates)
+        job["updated_at"] = time()
+
+    @staticmethod
+    def public_download_job(job: dict) -> dict:
+        data = job.copy()
+        data["tasks"] = list(job.get("tasks", {}).values())
+        return data
+
+    async def search_youtube(self, keyword: str, count: int | None = None) -> list[dict]:
+        keyword = (keyword or "").strip()
+        if not keyword:
+            raise HTTPException(status_code=400, detail="没有可用于搜索的标题")
+        count = count or self.parameter.youtube_search_count
+        count = min(max(count, 1), 10)
+        try:
+            import yt_dlp
+        except ImportError as e:
+            raise HTTPException(
+                status_code=500,
+                detail="缺少 yt-dlp 依赖，请先安装项目依赖或重新打包",
+            ) from e
+
+        def run_search():
+            headers = {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/120.0.0.0 Safari/537.36"
+                ),
+            }
+            if self.parameter.youtube_cookie:
+                headers["Cookie"] = self.parameter.youtube_cookie
+            ydl_opts = {
+                "quiet": True,
+                "no_warnings": True,
+                "force_ipv4": True,
+                "ignoreerrors": True,
+                "extract_flat": "in_playlist",
+                "http_headers": headers,
+            }
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                result = ydl.extract_info(f"ytsearch{count}:{keyword}", download=False)
+            entries = [i for i in (result or {}).get("entries", []) if i]
+            return [self.format_youtube_video(i) for i in entries[:count]]
+
+        try:
+            return await to_thread(run_search)
+        except Exception as e:
+            raise HTTPException(
+                status_code=400,
+                detail=f"YouTube 搜索失败：{e}",
+            ) from e
+
+    def get_web_settings(self) -> dict:
+        settings = self.parameter.get_settings_data()
+        return {
+            "cookie": settings.get("cookie", ""),
+            "cookie_tiktok": settings.get("cookie_tiktok", ""),
+            "youtube_cookie": settings.get("youtube_cookie", ""),
+            "youtube_search_count": settings.get("youtube_search_count", 5),
+            "root": settings.get("root", ""),
+            "folder_name": settings.get("folder_name", "Download"),
+        }
+
+    async def update_web_settings(self, extract: WebSettings) -> dict:
+        settings = self.parameter.get_settings_data()
+        updates = extract.model_dump(exclude_unset=True)
+        for key, value in updates.items():
+            if value is not None:
+                settings[key] = value
+        await self.parameter.set_settings_data(settings)
+        TikTok.__init__(self, self.parameter, self.database, True)
+        return self.get_web_settings()
+
+    @staticmethod
+    def format_douyin_video(data: dict) -> dict:
+        cover = data.get("static_cover") or data.get("dynamic_cover") or ""
+        downloads = data.get("downloads") or []
+        if not cover and downloads:
+            first = downloads[0]
+            cover = first if isinstance(first, str) else ""
+        return data | {
+            "title": data.get("desc") or data.get("id") or "",
+            "cover": cover,
+        }
+
+    @staticmethod
+    def format_youtube_video(data: dict) -> dict:
+        thumbnails = data.get("thumbnails")
+        thumbnail = ""
+        if isinstance(thumbnails, list) and thumbnails:
+            thumbnail = thumbnails[-1].get("url", "")
+        thumbnail = thumbnail or data.get("thumbnail", "")
+        video_id = data.get("id", "")
+        url = data.get("url") or (
+            f"https://www.youtube.com/watch?v={video_id}" if video_id else ""
+        )
+        if url and url.startswith("/"):
+            url = f"https://www.youtube.com{url}"
+        return {
+            "title": data.get("title", "未知标题"),
+            "id": video_id,
+            "url": url,
+            "thumbnail": thumbnail,
+        }
 
     async def run_server(
         self,
@@ -103,12 +415,73 @@ class APIServer(TikTok):
     def setup_routes(self):
         @self.server.get(
             "/",
+            summary=_("访问 Web 管理页面"),
+            description=_("打开 DouK-Downloader Web 管理页面"),
+            tags=[_("项目")],
+            response_class=HTMLResponse,
+        )
+        async def index():
+            return HTMLResponse(WEB_INDEX_HTML)
+
+        @self.server.get(
+            "/github",
             summary=_("访问项目 GitHub 仓库"),
             description=_("重定向至项目 GitHub 仓库主页"),
             tags=[_("项目")],
         )
-        async def index():
+        async def github():
             return RedirectResponse(url=REPOSITORY)
+
+        @self.server.get(
+            "/web/settings",
+            summary="获取网页管理配置",
+            tags=["Web UI"],
+        )
+        async def get_web_settings():
+            return self.get_web_settings()
+
+        @self.server.post(
+            "/web/settings",
+            summary="保存网页管理配置",
+            tags=["Web UI"],
+        )
+        async def set_web_settings(extract: WebSettings):
+            return await self.update_web_settings(extract)
+
+        @self.server.post(
+            "/web/douyin/parse",
+            summary="解析抖音作品链接",
+            tags=["Web UI"],
+        )
+        async def parse_douyin(extract: DouyinParseRequest):
+            return await self.parse_douyin_text(extract.text)
+
+        @self.server.post(
+            "/web/douyin/download",
+            summary="下载抖音作品",
+            tags=["Web UI"],
+        )
+        async def download_douyin(extract: DouyinDownloadRequest):
+            return await self.start_douyin_download(extract.detail_id)
+
+        @self.server.get(
+            "/web/downloads/{job_id}",
+            summary="获取下载进度",
+            tags=["Web UI"],
+        )
+        async def get_download_progress(job_id: str):
+            return self.get_download_job(job_id)
+
+        @self.server.post(
+            "/web/youtube/search",
+            summary="按标题搜索 YouTube",
+            tags=["Web UI"],
+        )
+        async def search_youtube(extract: YouTubeSearchRequest):
+            return {
+                "keyword": extract.keyword,
+                "results": await self.search_youtube(extract.keyword, extract.count),
+            }
 
         @self.server.get(
             "/token",

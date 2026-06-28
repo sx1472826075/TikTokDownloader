@@ -82,6 +82,8 @@ class Settings(BaseModel):
     storage_format: str | None = None
     cookie: str | dict = ""
     cookie_tiktok: str | dict = ""
+    youtube_cookie: str | None = ""
+    youtube_search_count: int | None = 5
     dynamic_cover: bool | None = None
     static_cover: bool | None = None
     proxy: str | None = None
